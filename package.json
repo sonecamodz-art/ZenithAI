@@ -1,0 +1,27 @@
+{
+  "name": "zenith-agent",
+  "version": "2.0.0",
+  "description": "Zenith — Local AI agent built on Claude Code's leaked architecture",
+  "type": "module",
+  "bin": {
+    "zenith": "./bin/zenith.js"
+  },
+  "scripts": {
+    "start": "tsx src/index.ts",
+    "build": "tsc",
+    "run:built": "node dist/index.js",
+    "dream": "tsx src/dream.ts",
+    "dev": "tsx --watch src/index.ts"
+  },
+  "dependencies": {
+    "openai": "^4.100.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.8.0"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

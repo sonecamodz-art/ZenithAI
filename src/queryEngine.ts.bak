@@ -1,0 +1,179 @@
+// src/queryEngine.ts
+// The core agentic loop for Zenith.
+
+import OpenAI from 'openai';
+import type { ZenithConfig, Message, QueryResult, ToolResult } from './types.js';
+import { TOOL_DEFINITIONS, executeTool } from './tools/registry.js';
+import { PermissionEngine } from './permissions/permissionEngine.js';
+import {
+  printToolCall,
+  printToolResult,
+  printAssistantPrefix,
+  createSpinner,
+} from './ui/renderer.js';
+
+export class QueryEngine {
+  private client: OpenAI;
+  private config: ZenithConfig;
+  private permissions: PermissionEngine;
+
+  constructor(config: ZenithConfig) {
+    this.config = config;
+    this.permissions = new PermissionEngine(config);
+    this.client = new OpenAI({
+      baseURL: config.ollamaBaseUrl,
+      apiKey: 'ollama',
+    });
+  }
+
+  async query(messages: Message[], systemPrompt: string): Promise<QueryResult> {
+    const history = [...messages] as OpenAI.Chat.ChatCompletionMessageParam[];
+    let toolCallCount = 0;
+    let finalResponse = '';
+
+    for (let iteration = 0; iteration < this.config.maxToolIterations; iteration++) {
+      printAssistantPrefix();
+      const spinner = createSpinner(iteration === 0 ? 'Thinking...' : 'Processing results...');
+
+      let completion: OpenAI.Chat.ChatCompletion;
+      try {
+        completion = await this.client.chat.completions.create({
+          model: this.config.model,
+          messages: [{ role: 'system', content: systemPrompt }, ...history],
+          tools: TOOL_DEFINITIONS as OpenAI.Chat.ChatCompletionTool[],
+          tool_choice: 'auto',
+          max_tokens: this.config.maxTokens,
+          temperature: this.config.temperature,
+        });
+      } catch (e: unknown) {
+        spinner.stop();
+        const msg = (e as Error).message;
+        throw new Error(
+          msg.includes('ECONNREFUSED') || msg.includes('fetch failed')
+            ? 'Cannot reach Ollama. Is it running?  ->  ollama serve'
+            : `LLM error: ${msg}`
+        );
+      }
+
+      const choice = completion.choices[0];
+      if (!choice) { spinner.stop(); throw new Error('LLM returned no choices'); }
+
+      const llmMsg = choice.message;
+      spinner.stop();
+
+      history.push({
+        role: 'assistant',
+        content: llmMsg.content ?? null,
+        ...(llmMsg.tool_calls ? { tool_calls: llmMsg.tool_calls } : {}),
+      });
+
+      // No tool calls = final answer
+      if (!llmMsg.tool_calls || llmMsg.tool_calls.length === 0) {
+        finalResponse = llmMsg.content ?? '';
+        break;
+      }
+
+      // Max iterations guard
+      if (iteration === this.config.maxToolIterations - 1) {
+        finalResponse = 'I reached the maximum number of steps. Here is what I completed.';
+        break;
+      }
+
+      // Execute tool calls
+      for (const toolCall of llmMsg.tool_calls) {
+        const toolName = toolCall.function.name;
+        let toolArgs: Record<string, unknown> = {};
+        try {
+          toolArgs = JSON.parse(toolCall.function.arguments) as Record<string, unknown>;
+        } catch { /* bad JSON from model - run with empty args */ }
+
+        printToolCall(toolName, toolCall.function.arguments);
+
+        const permDetail = getPermissionDetail(toolName, toolArgs);
+        const allowed = await this.permissions.check(toolName, permDetail);
+
+        let result: ToolResult;
+        if (!allowed) {
+          result = { success: false, output: '', error: 'Permission denied. Suggest an alternative.' };
+        } else {
+          result = await executeTool(toolName, toolArgs, this.config.projectPath);
+        }
+
+        printToolResult(result.success, result.error ?? result.output);
+        toolCallCount++;
+
+        history.push({
+          role: 'tool',
+          tool_call_id: toolCall.id,
+          content: result.success
+            ? result.output
+            : `ERROR: ${result.error ?? 'Unknown error'}\n${result.output}`,
+        });
+      }
+    }
+
+    // Map history back to our Message type
+    const resultMessages: Message[] = history.map(h => {
+      const base: Message = {
+        role: h.role as Message['role'],
+        content:
+          typeof h.content === 'string' ? h.content
+          : h.content == null ? null
+          : JSON.stringify(h.content),
+      };
+      if ('tool_calls' in h && h.tool_calls) {
+        base.tool_calls = h.tool_calls.map(tc => ({
+          id: tc.id,
+          type: 'function' as const,
+          function: { name: tc.function.name, arguments: tc.function.arguments },
+        }));
+      }
+      if ('tool_call_id' in h && h.tool_call_id) {
+        base.tool_call_id = h.tool_call_id;
+      }
+      return base;
+    });
+
+    return { response: finalResponse, messages: resultMessages, toolCallCount };
+  }
+
+  // Lightweight extraction - no tools, lower temp. Used for memory/compaction/dream.
+  async extractText(prompt: string, maxTokens = 600): Promise<string> {
+    try {
+      const resp = await this.client.chat.completions.create({
+        model: this.config.model,
+        messages: [{ role: 'user', content: prompt }],
+        max_tokens: maxTokens,
+        temperature: 0.3,
+      });
+      return resp.choices[0]?.message?.content ?? '';
+    } catch { return ''; }
+  }
+
+  async testConnection(): Promise<{ ok: boolean; error?: string }> {
+    try {
+      const resp = await this.client.chat.completions.create({
+        model: this.config.model,
+        messages: [{ role: 'user', content: 'ping' }],
+        max_tokens: 5,
+      });
+      return { ok: !!resp.choices[0]?.message?.content };
+    } catch (e: unknown) {
+      return { ok: false, error: (e as Error).message };
+    }
+  }
+
+  getPermissions(): PermissionEngine { return this.permissions; }
+}
+
+function getPermissionDetail(toolName: string, args: Record<string, unknown>): string {
+  switch (toolName) {
+    case 'bash':        return String(args.command ?? '');
+    case 'write_file':
+    case 'edit_file':
+    case 'read_file':   return String(args.path ?? '');
+    case 'web_fetch':   return String(args.url ?? '');
+    case 'list_dir':    return String(args.path ?? '.');
+    default:            return JSON.stringify(args).slice(0, 120);
+  }
+}
